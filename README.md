@@ -211,6 +211,7 @@ that required paid sponsorship upon exceeding a free limit.
 | `--concurrency`   | 1           | Maximum number of concurrently running Tart VMs to calculate the `auto` resources                                                                               |
 | `--cpu`           | no override | Override default image CPU configuration (number of CPUs or `auto`<sup>1</sup>)                                                                                 |
 | `--memory`        | no override | Override default image memory configuration (size in megabytes or `auto`<sup>1</sup>)                                                                           |
+| `--disk-size`     | no override | Override default image disk size (size in gigabytes, can only be increased<sup>2</sup>)                                                                         |
 | `--dir`           |             | `--dir` arguments to pass to `tart run`, can be specified multiple times                                                                                        |
 | `--disk`          |             | `--disk` arguments to pass to `tart run`, can be specified multiple times                                                                                       |
 | `--auto-prune`    | true        | Whether to enable or disable the Tart's auto-pruning mechanism (sets the `TART_NO_AUTO_PRUNE` environment variable for Tart command invocations under the hood) |
@@ -228,6 +229,8 @@ that required paid sponsorship upon exceeding a free limit.
 | `--user`          |             | username to drop privileges to (see the note in the beginning of this `README.md` about "Local Network" helper process)                                         |
 
 <sup>1</sup>: automatically distributes all host resources according to the concurrency level (for example, VM gets all of the host CPU and RAM assigned when `--concurrency` is 1, and half of that when `--concurrency` is 2)
+
+<sup>2</sup>: values that are not larger than the image's disk size are ignored. Note that the guest needs to grow its partition and filesystem to make use of the additional space: for macOS, the image needs to be prepared accordingly (for example, by not having a recovery partition after the system container and by running the [Tart Guest Agent](https://github.com/cirruslabs/tart-guest-agent) that resizes the disk on boot). Since macOS guests grow their disk asynchronously after boot, the `prepare` stage waits up to ~40 seconds for that to happen, otherwise a warning is logged and the job continues with the current disk size. See [Tart FAQ](https://tart.run/faq/#disk-resizing) for more details.
 
 ## Supported environment variables
 
