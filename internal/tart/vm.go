@@ -17,6 +17,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/alecthomas/units"
 	"github.com/avast/retry-go/v4"
 	"github.com/cirruslabs/gitlab-tart-executor/internal/dialer"
 	"github.com/cirruslabs/gitlab-tart-executor/internal/gitlab"
@@ -34,12 +35,26 @@ var (
 	ErrVMFailed     = errors.New("VM errored")
 )
 
+// How many times and how often to check whether the guest has grown
+// its root filesystem after "tart set --disk-size": the first check
+// happens immediately, so the total wait time is at most 40 seconds.
+const (
+	diskResizeCheckAttempts = 3
+	diskResizeCheckInterval = 20 * time.Second
+)
+
+// diskResizeTolerance accounts for the partitions that precede the root
+// APFS container (e.g. the ~0.5 GB Apple_APFS_ISC) and the partition table.
+const diskResizeTolerance = uint64(units.GiB)
+
 type VM struct {
-	id string
+	id              string
+	resizedDiskSize uint64
 }
 
 type VMInfo struct {
-	OS string `json:"os"`
+	OS   string `json:"os"`
+	Disk uint64 `json:"disk"`
 }
 
 func ExistingVM(gitLabEnv gitlab.Env) *VM {
@@ -55,6 +70,7 @@ func CreateNewVM(
 	config Config,
 	cpuOverride uint64,
 	memoryOverride uint64,
+	diskSizeOverride uint64,
 	additionalCloneAndPullEnv map[string]string,
 ) (*VM, error) {
 	vm := &VM{
@@ -62,7 +78,7 @@ func CreateNewVM(
 	}
 
 	if err := vm.cloneAndConfigure(ctx, image, config, cpuOverride, memoryOverride,
-		additionalCloneAndPullEnv); err != nil {
+		diskSizeOverride, additionalCloneAndPullEnv); err != nil {
 		return nil, fmt.Errorf("failed to clone the VM: %w", err)
 	}
 
@@ -76,6 +92,7 @@ func (vm *VM) cloneAndConfigure(
 	config Config,
 	cpuOverride uint64,
 	memoryOverride uint64,
+	diskSizeOverride uint64,
 	additionalCloneAndPullEnv map[string]string,
 ) error {
 	log.Println("Cloning a new VM...")
@@ -108,6 +125,12 @@ func (vm *VM) cloneAndConfigure(
 	if memoryOverride != 0 {
 		_, _, err = TartExec(ctx, "set", "--memory", strconv.FormatUint(memoryOverride, 10), vm.id)
 		if err != nil {
+			return err
+		}
+	}
+
+	if diskSizeOverride != 0 {
+		if err := vm.growDisk(ctx, diskSizeOverride); err != nil {
 			return err
 		}
 	}
@@ -340,6 +363,71 @@ func (vm *VM) Delete() error {
 	return nil
 }
 
+// WaitForDiskResize waits for the guest to grow its root filesystem after
+// the VM's disk was resized by "tart set --disk-size", which happens
+// asynchronously after boot (e.g. by the Tart Guest Agent on macOS).
+//
+// If the guest doesn't grow its root filesystem in time, a warning is
+// logged and the VM continues to be used with the current size.
+func (vm *VM) WaitForDiskResize(ctx context.Context, sshClient *ssh.Client) error {
+	if vm.resizedDiskSize == 0 {
+		return nil
+	}
+
+	vmInfo, err := vm.Info(ctx)
+	if err != nil {
+		return err
+	}
+
+	if vmInfo.OS != "darwin" {
+		log.Printf("Not waiting for the guest to grow its disk, not supported for %q guests\n", vmInfo.OS)
+
+		return nil
+	}
+
+	log.Printf("Waiting for the guest to grow its disk to %d GB...\n", vm.resizedDiskSize)
+
+	// Tart uses decimal gigabytes
+	diskSizeBytes := vm.resizedDiskSize * 1000 * 1000 * 1000
+
+	var containerSize uint64
+
+	for attempt := 1; ; attempt++ {
+		containerSize, err = guestRootContainerSize(sshClient)
+		if err != nil {
+			log.Printf("Warning: failed to determine the guest's disk size, "+
+				"continuing with the current size: %v\n", err)
+
+			return nil
+		}
+
+		if containerSize+diskResizeTolerance >= diskSizeBytes {
+			log.Println("Guest disk was resized!")
+
+			return nil
+		}
+
+		if attempt == diskResizeCheckAttempts {
+			break
+		}
+
+		log.Printf("Guest disk is not resized yet (%.1f of %d GB), checking again in %s...\n",
+			float64(containerSize)/1e9, vm.resizedDiskSize, diskResizeCheckInterval)
+
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(diskResizeCheckInterval):
+		}
+	}
+
+	log.Printf("Warning: guest did not grow its disk to %d GB (currently %.1f GB), continuing with "+
+		"the current size, make sure that the image supports disk resizing "+
+		"(see https://tart.run/faq/#disk-resizing)\n", vm.resizedDiskSize, float64(containerSize)/1e9)
+
+	return nil
+}
+
 func TartExec(
 	ctx context.Context,
 	args ...string,
@@ -428,4 +516,55 @@ func tartCommandPath() (string, error) {
 	}
 
 	return result, nil
+}
+
+// growDisk resizes the VM's disk to the requested size in gigabytes,
+// skipping the resize when the disk is already at least that large,
+// because Tart can only increase the disk size.
+func (vm *VM) growDisk(ctx context.Context, diskSize uint64) error {
+	vmInfo, err := vm.Info(ctx)
+	if err != nil {
+		return err
+	}
+
+	if diskSize <= vmInfo.Disk {
+		log.Printf("Requested disk size of %d GB is not larger than the image's disk size "+
+			"of %d GB, skipping resize\n", diskSize, vmInfo.Disk)
+
+		return nil
+	}
+
+	_, _, err = TartExec(ctx, "set", "--disk-size", strconv.FormatUint(diskSize, 10), vm.id)
+	if err != nil {
+		return err
+	}
+
+	vm.resizedDiskSize = diskSize
+
+	return nil
+}
+
+// guestRootContainerSize returns the size of the APFS container
+// that holds the guest's root filesystem in bytes.
+func guestRootContainerSize(sshClient *ssh.Client) (uint64, error) {
+	session, err := sshClient.NewSession()
+	if err != nil {
+		return 0, err
+	}
+	defer session.Close()
+
+	output, err := session.Output("diskutil info -plist / | plutil -convert json -o - -")
+	if err != nil {
+		return 0, err
+	}
+
+	var info struct {
+		APFSContainerSize uint64 `json:"APFSContainerSize"`
+	}
+
+	if err := json.Unmarshal(output, &info); err != nil {
+		return 0, err
+	}
+
+	return info.APFSContainerSize, nil
 }

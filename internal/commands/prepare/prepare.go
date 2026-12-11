@@ -37,6 +37,7 @@ var installGitlabRunnerCurlScript string
 var concurrency uint64
 var cpuOverrideRaw string
 var memoryOverrideRaw string
+var diskSizeOverrideRaw string
 var customDirectoryMounts []string
 var customDiskMounts []string
 var autoPrune bool
@@ -64,6 +65,8 @@ func NewCommand() *cobra.Command {
 		"Override default image CPU configuration (number of CPUs or \"auto\")")
 	command.PersistentFlags().StringVar(&memoryOverrideRaw, "memory", "",
 		"Override default image memory configuration (size in megabytes or \"auto\")")
+	command.PersistentFlags().StringVar(&diskSizeOverrideRaw, "disk-size", "",
+		"Override default image disk size (size in gigabytes, can only be increased)")
 	command.PersistentFlags().StringArrayVar(&customDirectoryMounts, "dir", []string{},
 		"\"--dir\" arguments to pass to \"tart run\", can be specified multiple times")
 	command.PersistentFlags().StringArrayVar(&customDiskMounts, "disk", []string{},
@@ -99,6 +102,11 @@ func runPrepareVM(cmd *cobra.Command, _ []string) error {
 	}
 
 	memoryOverride, err := parseMemoryOverride(cmd.Context(), memoryOverrideRaw)
+	if err != nil {
+		return err
+	}
+
+	diskSizeOverride, err := parseDiskSizeOverride(diskSizeOverrideRaw)
 	if err != nil {
 		return err
 	}
@@ -157,7 +165,7 @@ func runPrepareVM(cmd *cobra.Command, _ []string) error {
 	}
 
 	vm, err := tart.CreateNewVM(cmd.Context(), gitLabEnv.VirtualMachineID(), gitLabEnv.JobImage,
-		config, cpuOverride, memoryOverride, additionalCloneAndPullEnv)
+		config, cpuOverride, memoryOverride, diskSizeOverride, additionalCloneAndPullEnv)
 	if err != nil {
 		return err
 	}
@@ -177,6 +185,10 @@ func runPrepareVM(cmd *cobra.Command, _ []string) error {
 	defer ssh.Close()
 
 	log.Println("Was able to SSH!")
+
+	if err := vm.WaitForDiskResize(cmd.Context(), ssh); err != nil {
+		return err
+	}
 
 	installGitlabRunnerScript, err := installGitlabRunnerScript(config.InstallGitlabRunner)
 	if err != nil {
@@ -405,6 +417,26 @@ func parseMemoryOverride(ctx context.Context, override string) (uint64, error) {
 
 	// Exact override
 	return strconv.ParseUint(override, 10, 64)
+}
+
+func parseDiskSizeOverride(override string) (uint64, error) {
+	// No override
+	if override == "" {
+		return 0, nil
+	}
+
+	// Exact override, Tart accepts disk sizes that fit into UInt16
+	diskSize, err := strconv.ParseUint(override, 10, 16)
+	if err != nil {
+		return 0, fmt.Errorf("%w: invalid disk size %q, expected a number of gigabytes between 1 and 65535",
+			ErrFailed, override)
+	}
+
+	if diskSize == 0 {
+		return 0, fmt.Errorf("%w: disk size should be greater than zero", ErrFailed)
+	}
+
+	return diskSize, nil
 }
 
 func installGitlabRunnerScript(installGitlabRunner string) (string, error) {
